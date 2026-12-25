@@ -14,6 +14,7 @@ import claude_code
 import freeai
 import make_sample
 import mutate
+import pull_request
 import run_cases
 import sandbox
 import testgen
@@ -441,6 +442,12 @@ class Sandbox(unittest.TestCase):
     def setUp(self):
         self.box = sandbox.DockerSandbox("image:1")
 
+    def test_restore_cannot_change_the_git_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / ".git").mkdir()
+            command = self.box.restore_command("n", folder, "T/T.csproj")
+        self.assertTrue(any(a.endswith("target=/work/.git,readonly") for a in command))
+
     def test_tests_run_without_network_and_cannot_write_to_the_clone(self):
         command = self.box.test_command("n", "C:/clone", "T/T.csproj", "C:/results", True)
         self.assertEqual(command[command.index("--network") + 1], "none")
@@ -482,6 +489,82 @@ class Sandbox(unittest.TestCase):
             self.assertFalse(counts["ok"])
             self.assertEqual(box.calls, ["restore"])
             self.assertIn("restore output", output)
+
+
+class FakeGh:
+    def __init__(self, comments=()):
+        self.commands, self.sent = [], None
+        self.comments = comments
+
+    def __call__(self, command, cwd=None, stdin=None):
+        self.commands.append(command)
+        if command[:3] == ["gh", "pr", "view"]:
+            return json.dumps({"url": "https://github.com/o/r/pull/7", "number": 7,
+                               "baseRefName": "main", "baseRefOid": "b" * 40, "headRefOid": "a" * 40})
+        if command[:2] == ["git", "fetch"]:
+            return ""
+        if command[:3] == ["gh", "api", "user"]:
+            return "me\n"
+        if "--paginate" in command:
+            return "\n".join(json.dumps(c) for c in self.comments)
+        self.sent = json.loads(stdin)["body"]
+        return json.dumps({"html_url": "https://example.test/comment"})
+
+
+RESULT = {"status": "passed", "model": "m", "tests_added": 3, "changed_lines_covered": [5, 5],
+          "mutation": {"valid": 4, "killed_by_new_tests": 3}, "bugs": [], "concerns": [],
+          "shortfalls": [], "files": {"T/A.cs": "class A {}"}}
+
+
+class PullRequest(unittest.TestCase):
+    def test_fetches_both_sides_from_the_pull_requests_own_repository(self):
+        gh = FakeGh()
+        pull = pull_request.fetch(".", 7, run=gh)
+        self.assertEqual((pull["base"], pull["head"]), ("b" * 40, "a" * 40))
+        self.assertEqual(gh.commands[1][-3:],
+                         ["https://github.com/o/r.git", "main", "refs/pull/7/head"])
+
+    def test_comment_shows_results_and_files(self):
+        body = pull_request.comment_body(RESULT, "a" * 40)
+        self.assertTrue(body.startswith(pull_request.MARKER))
+        for part in ("Changed lines run: 5 of 5", "caught: 3 of 4", "class A {}", "aaaaaaaa"):
+            self.assertIn(part, body)
+
+    def test_comment_names_the_model_that_answered(self):
+        body = pull_request.comment_body({**RESULT, "model": "default", "answered_by": ["real-model"]},
+                                         "a" * 40)
+        self.assertIn("model `real-model`", body)
+
+    def test_model_text_cannot_notify_people_or_break_the_code_block(self):
+        report = {**RESULT, "status": "possible_bug", "bugs": ["ask @someone"],
+                  "files": {"T/A.cs": "// ```\n// @other"}}
+        body = pull_request.comment_body(report, "a" * 40)
+        self.assertNotIn("@someone", body)
+        self.assertIn("````csharp\n// ```\n// @other\n````", body)
+
+    def test_long_files_are_left_out_of_the_comment(self):
+        report = {**RESULT, "files": {"T/Big.cs": "x" * 70_000}}
+        body = pull_request.comment_body(report, "a" * 40)
+        self.assertLessEqual(len(body), pull_request.MAX_COMMENT)
+        self.assertIn("too long to show", body)
+
+    def test_first_run_adds_a_comment_and_the_next_edits_it(self):
+        pull = {"repository": "o/r", "number": 7}
+        gh = FakeGh([{"id": 1, "login": "other", "body": pull_request.MARKER}])
+        pull_request.post(pull, "body", run=gh)
+        self.assertEqual(gh.commands[-1][2:5], ["--method", "POST", "repos/o/r/issues/7/comments"])
+        gh = FakeGh([{"id": 2, "login": "me", "body": pull_request.MARKER + " old"}])
+        pull_request.post(pull, "body", run=gh)
+        self.assertEqual(gh.commands[-1][2:5], ["--method", "PATCH", "repos/o/r/issues/comments/2"])
+
+    def test_nothing_is_posted_without_the_comment_flag_or_without_results(self):
+        real = pull_request.post
+        pull_request.post = lambda *a: self.fail("posted")
+        try:
+            testgen.publish({"head": "a" * 40}, RESULT, send=False)
+            testgen.publish({"head": "a" * 40}, {"status": "step_limit"}, send=True)
+        finally:
+            pull_request.post = real
 
 
 def docker_ready():

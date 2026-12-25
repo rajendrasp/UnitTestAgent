@@ -51,6 +51,9 @@ class DockerSandbox:
     def restore_command(self, name, root, project):
         options = ["--mount", f"type=bind,source={root},target={WORK}",
                    "--mount", f"type=volume,source={PACKAGES},target=/nuget"]
+        if os.path.isdir(os.path.join(root, ".git")):  # git on this PC reads this later
+            options += ["--mount", f"type=bind,source={os.path.join(root, '.git')},"
+                                   f"target={WORK}/.git,readonly"]
         return self._command(name, options, 'exec dotnet restore "$@"', [f"{WORK}/{project}"])
 
     def test_command(self, name, root, project, results, coverage):

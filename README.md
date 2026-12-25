@@ -25,6 +25,7 @@ flowchart LR
 | `testgen.py` | The agent loop, its tools and guards, verification |
 | `mutate.py` | Plants mistakes on changed lines and scores the new tests |
 | `sandbox.py` | Runs the tests in a Docker container |
+| `pull_request.py` | Reads a GitHub pull request and comments on it |
 | `claude_code.py`, `freeai.py` | Other model providers (Claude Code, OpenAI-style APIs) |
 | `make_sample.py`, `run_cases.py` | Five small cases and the batch experiment |
 | `test_testgen.py` | Tests for the agent itself, with a scripted fake model |
@@ -116,6 +117,19 @@ model has written anything, and are kept in the `testgen-nuget` Docker volume.
 - Projects must build on Linux: .NET Framework and Windows-only targets will not.
 - Use `--sandbox-image` if your tests target another .NET runtime.
 - A container limits what a test can reach; it is not a guarantee against every escape.
+
+## Pull requests
+
+In a local clone of a GitHub repository, with the GitHub CLI signed in (`gh auth login`):
+
+    .venv\Scripts\python testgen.py --repo PATH --pr 12 --provider claude-code
+
+This tests the pull request's changes and prints the comment it would post. Add `--comment` to post it.
+The comment shows the result, changed-line coverage, any reported bug and the test files. A later run
+edits the same comment. Nothing is pushed to the branch, and no comment is posted if the run did not
+finish with a usable result.
+
+Pull requests can hold anyone's code, so `--pr` uses the Docker sandbox unless you pass `--sandbox none`.
 
 ## Free option: FreeAI
 

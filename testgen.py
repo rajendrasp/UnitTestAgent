@@ -1,6 +1,7 @@
 """Unit test agent: writes xUnit/NUnit/MSTest tests for newly committed C# code.
 
     python testgen.py --repo PATH [--base HEAD~1] [--head HEAD] [--provider freeai|gemini]
+    python testgen.py --repo PATH --pr NUMBER [--comment]
 
 The model picks each step; this program runs the tools, enforces the limits and
 decides whether the result is acceptable. Work happens in a throwaway clone and
@@ -21,6 +22,7 @@ from pathlib import Path
 
 import claude_code
 import mutate
+import pull_request
 import sandbox as sandboxes
 
 DEFAULT_MODEL = "claude-opus-5-5"
@@ -514,15 +516,28 @@ def build_client(provider, model=None):
     return anthropic.Anthropic(), model or DEFAULT_MODEL
 
 
+def publish(pull, report, send):
+    """Show the pull request comment, and post it only when asked to."""
+    if report["status"] not in pull_request.REPORTABLE:
+        print(f"\nNothing to post on the pull request for status '{report['status']}'.")
+        return
+    body = pull_request.comment_body(report, pull["head"])
+    if send:
+        print(f"\nComment posted: {pull_request.post(pull, body)}")
+    else:
+        print(f"\nComment not posted (add --comment to post it):\n\n{body}")
+
+
 def add_sandbox_options(parser):
-    parser.add_argument("--sandbox", default="none", choices=["none", "docker"],
-                        help="docker: build and run the tests in a container without network access")
+    parser.add_argument("--sandbox", choices=["none", "docker"],
+                        help="docker: build and run the tests in a container without network "
+                             "access (the default with --pr)")
     parser.add_argument("--sandbox-image", default=sandboxes.DEFAULT_IMAGE,
                         help="Linux .NET SDK image; it needs the runtime your tests target")
 
 
 def build_sandbox(args):
-    if args.sandbox == "none":
+    if args.sandbox != "docker":
         return None
     box = sandboxes.DockerSandbox(args.sandbox_image)
     box.check()
@@ -544,8 +559,11 @@ def apply(repo, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--base", default="HEAD~1", help="commit before the new code")
-    parser.add_argument("--head", default="HEAD", help="commit with the new code")
+    parser.add_argument("--base", help="commit before the new code (default HEAD~1)")
+    parser.add_argument("--head", help="commit with the new code (default HEAD)")
+    parser.add_argument("--pr", type=int, help="test a GitHub pull request of this clone (uses gh)")
+    parser.add_argument("--comment", action="store_true",
+                        help="post the result as a comment on the pull request (needs --pr)")
     parser.add_argument("--test-project", help="path to the test .csproj, relative to the repo")
     parser.add_argument("--provider", default="claude", choices=["claude", "claude-code", "freeai", "gemini"])
     parser.add_argument("--model", help="default depends on the provider")
@@ -564,6 +582,12 @@ def main():
                         help="fail if under this mutation score in percent (needs --mutants)")
     add_sandbox_options(parser)
     args = parser.parse_args()
+    if args.comment and not args.pr:
+        parser.error("--comment needs --pr")
+    if args.pr and (args.base or args.head):
+        parser.error("--pr picks the commits itself; drop --base and --head")
+    # A pull request can hold anyone's code, so it is built in a container unless you say otherwise.
+    args.sandbox = args.sandbox or ("docker" if args.pr else "none")
     for tool in ("git",) if args.sandbox == "docker" else ("git", "dotnet"):
         if not shutil.which(tool):
             raise SystemExit(f"{tool} is not on PATH")
@@ -572,7 +596,9 @@ def main():
 
     box = build_sandbox(args)
     client, model = build_client(args.provider, args.model)
-    report = generate(client, args.repo, args.base, args.head, args.test_project,
+    pull = pull_request.fetch(args.repo, args.pr) if args.pr else None
+    base, head = (pull["base"], pull["head"]) if pull else (args.base or "HEAD~1", args.head or "HEAD")
+    report = generate(client, args.repo, base, head, args.test_project,
                       model, args.effort, args.max_steps, args.max_cost, args.mutants,
                       args.variant, args.feedback_rounds, args.min_coverage, args.min_score, box)
     Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -581,7 +607,9 @@ def main():
     print("\n" + json.dumps(shown, indent=2))
     for name, text in report["files"].items():
         print(f"\n===== {name} =====\n{text}")
-    if report["status"] == "passed" and sys.stdin.isatty():
+    if pull:
+        publish(pull, report, args.comment)
+    elif report["status"] == "passed" and sys.stdin.isatty():
         if input("\nAdd these test files to your repo? [y/N] ").strip().lower() == "y":
             apply(args.repo, report["files"])
     return 0 if report["status"] in ("passed", "nothing_to_test") else 1
