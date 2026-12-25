@@ -190,6 +190,11 @@ The program decides, not the model: existing tests must pass first, then the
 whole test project must pass with more tests than before. Skipped tests are
 refused.
 
+The model may also answer that no new tests are needed. The run then ends as `no_tests_needed` (exit
+code 0) only if the program's own coverage shows the existing tests already run every changed line, or
+that no changed line can be executed. Otherwise it is `no_tests_added`. Coverage shows that a line
+runs, not that its result is checked, so this can accept weak existing tests.
+
 A model's bug report counts (`possible_bug`) only if a test really fails. A report with no failing test
 is listed under `concerns` and does not change the result.
 
@@ -211,7 +216,7 @@ Two measurements are always reported. To enforce them, pass `--min-coverage 90` 
 
 ## Use in a script or pipeline
 
-Exit code 0 means `passed` or `nothing_to_test`; anything else exits 1. The full result is in the
+Exit code 0 means `passed`, `no_tests_needed` or `nothing_to_test`; anything else exits 1. The full result is in the
 `--report` JSON file. Without a terminal, no files are added to your repo.
 
 ## Test the agent itself

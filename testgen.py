@@ -39,12 +39,17 @@ MAX_CHARS = 30_000
 
 SYSTEM = """You write unit tests for newly submitted C# code.
 
-Work like this: read the diff, read the code around it, look at how the existing
-tests are written, then write new test files and run them.
+Work like this: read the diff, read the code around it, read the existing tests for
+it (the diff leaves out tests that came with the change, so look in the test project),
+then write new test files only for what those tests do not already check, and run them.
 
 Rules:
 - Test what the code is meant to do (names, doc comments, callers), not just what
   it currently does. Cover boundaries and error cases of the changed lines.
+- Write as few tests as that needs, one for each distinct behaviour. Do not test the
+  language or the framework, or conditions you made up inside the test itself.
+- If the existing tests already check everything that changed, write nothing and end
+  your reply with the line: NO NEW TESTS NEEDED
 - You can only add new .cs files inside the test project.
 - If a test fails because the code under test looks wrong, keep the test as it is
   and call report_bug. Never weaken or delete an assertion to make it pass.
@@ -246,10 +251,8 @@ class Workspace:
             return f"error: {error}", True
 
 
-def diff_coverage(reports, root, changed, mount=None):
-    """(covered, coverable) counts for the changed lines, or None without coverage data."""
-    if not reports:
-        return None
+def line_hits(reports, root, mount=None):
+    """{(file, line): times run} from the coverage reports."""
     hits = {}
     for report in reports:
         sources = [s.text or "" for s in report.iter("source")]
@@ -267,8 +270,23 @@ def diff_coverage(reports, root, changed, mount=None):
                         key = (rel, int(line.get("number")))
                         hits[key] = max(hits.get(key, 0), int(line.get("hits")))
                     break
+    return hits
+
+
+def diff_coverage(reports, root, changed, mount=None):
+    """(covered, coverable) counts for the changed lines, or None without coverage data."""
+    if not reports:
+        return None
+    hits = line_hits(reports, root, mount)
     relevant = [hits[(p, n)] for p, lines in changed.items() for n in lines if (p, n) in hits]
     return sum(1 for h in relevant if h), len(relevant)
+
+
+def nothing_runnable(reports, root, changed, mount=None):
+    """True only if coverage measured every changed file and found no executable changed line."""
+    measured = {file for file, _ in line_hits(reports, root, mount)}
+    return (set(changed) <= measured
+            and diff_coverage(reports, root, changed, mount)[1] == 0)
 
 
 def estimate_cost(model, usage):
@@ -282,11 +300,16 @@ BOUNDARY_RULE = """
 - For every limit or comparison in the changed code (<, <=, >, >=, ==, lengths, counts),
   test the value just below it, exactly on it, and just above it. Also test zero, empty
   and null where the code handles them. Assert exact expected results, not only that
-  nothing was thrown."""
+  nothing was thrown. This is about limits written in the changed code only."""
 
 
-def system_for(variant):
-    return SYSTEM + (BOUNDARY_RULE if variant in ("b", "c") else "")
+def system_for(variant, runnable=True):
+    return SYSTEM + (BOUNDARY_RULE if variant in ("b", "c") and runnable else "")
+
+
+NOT_RUNNABLE = ("\n\nNo changed line can be executed by itself (for example only a signature, type "
+                "constraint or attribute changed). Write at most a few tests for what the change "
+                "newly allows or forbids, or none if the existing tests already show it.")
 
 
 def feedback_text(survivors):
@@ -400,7 +423,7 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
 
         workspace = Workspace(root, project, sandbox=sandbox)
         print("Running the existing tests...")
-        before, _, output = workspace.test()
+        before, baseline, output = workspace.test()
         if not before["ok"]:
             return {"status": "baseline_failing", "files": {}, "output": output}
 
@@ -408,8 +431,13 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
         if len(diff) > MAX_CHARS * 2:
             raise SystemExit("The diff is too large for one run; pick a smaller range.")
         task = f"Test project: {project.relative_to(root).as_posix()}\n\n<diff>\n{diff}\n</diff>"
+        mount = sandbox.mount if sandbox else None
+        existing = diff_coverage(baseline, root, changed, mount)  # what the old tests already run
+        runnable = not (baseline and nothing_runnable(baseline, root, changed, mount))
+        if not runnable:
+            task += NOT_RUNNABLE
         messages, log = [{"role": "user", "content": task}], []
-        system = system_for(variant)
+        system = system_for(variant, runnable)
         print("Agent working...")
         loop = claude_code.loop if getattr(client, "runs_own_loop", False) else agent_loop
         stop, summary, cost, steps, waits = loop(
@@ -457,10 +485,13 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
         elif not after["ok"]:
             status = "tests_failing"
         elif added <= 0:
-            status = "no_tests_added"
+            # "Nothing to add" is believed only if the old tests already run every changed line.
+            agreed = (not workspace.written and "NO NEW TESTS NEEDED" in summary.upper()
+                      and existing and existing[0] == existing[1])
+            status = "no_tests_needed" if agreed else "no_tests_added"
         else:
             status = "passed"
-        coverage = diff_coverage(reports, root, changed, sandbox.mount if sandbox else None)
+        coverage = diff_coverage(reports, root, changed, mount)
         seconds = round(time.time() - started)
         mutation = None
         if status == "passed" and mutants:
@@ -612,7 +643,7 @@ def main():
     elif report["status"] == "passed" and sys.stdin.isatty():
         if input("\nAdd these test files to your repo? [y/N] ").strip().lower() == "y":
             apply(args.repo, report["files"])
-    return 0 if report["status"] in ("passed", "nothing_to_test") else 1
+    return 0 if report["status"] in ("passed", "nothing_to_test", "no_tests_needed") else 1
 
 
 if __name__ == "__main__":

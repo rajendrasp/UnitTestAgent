@@ -567,6 +567,46 @@ class PullRequest(unittest.TestCase):
             pull_request.post = real
 
 
+class NoMoreThanNeeded(unittest.TestCase):
+    def coverage(self, root, hits):
+        rows = "".join(f'<line number="{n}" hits="{h}"/>' for n, h in hits.items())
+        return [testgen.ET.ElementTree(testgen.ET.fromstring(
+            f'<coverage><sources><source>{root}</source></sources>'
+            f'<class filename="A.cs"><lines>{rows}</lines></class></coverage>'))]
+
+    def test_a_change_is_not_runnable_only_when_its_file_was_measured(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            reports = self.coverage(root, {10: 1})
+            self.assertTrue(testgen.nothing_runnable(reports, root, {"A.cs": {3}}))
+            self.assertFalse(testgen.nothing_runnable(reports, root, {"A.cs": {10}}))
+            self.assertFalse(testgen.nothing_runnable(reports, root, {"B.cs": {3}}))
+
+    def test_boundary_rule_is_left_out_when_nothing_can_run(self):
+        self.assertIn("just below", testgen.system_for("b"))
+        self.assertNotIn("just below", testgen.system_for("b", runnable=False))
+
+    def test_saying_no_tests_are_needed_is_not_believed_for_uncovered_lines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            client = FakeClient(reply(text="NO NEW TESTS NEEDED"))
+            report = testgen.generate(client, sample(folder))
+        self.assertEqual(report["status"], "no_tests_added")
+
+    def test_no_tests_needed_is_accepted_when_old_tests_run_the_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = sample(folder)
+            path = repo / "Shop/Pricing.cs"
+            # change only the line the existing test already runs
+            old = path.read_text(encoding="utf-8")
+            line = "unitPrice * quantity;"
+            self.assertIn(line, old)
+            path.write_text(old.replace(line, "quantity * unitPrice;", 1), encoding="utf-8")
+            testgen.git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "swap")
+            client = FakeClient(reply(text="Covered already.\nNO NEW TESTS NEEDED"))
+            report = testgen.generate(client, repo)
+        self.assertEqual(report["status"], "no_tests_needed", report.get("output"))
+
+
 def docker_ready():
     try:
         done = subprocess.run(["docker", "version", "--format", "{{.Server.Os}}"],
