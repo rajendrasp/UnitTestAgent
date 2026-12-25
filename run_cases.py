@@ -66,16 +66,18 @@ def main():
     parser.add_argument("--variant", default="a", choices=["a", "b", "c"])
     parser.add_argument("--feedback-rounds", type=int, default=2)
     parser.add_argument("--out", default="results.json")
+    testgen.add_sandbox_options(parser)
     args = parser.parse_args()
     cases = args.cases.split(",")
     unknown = [c for c in cases if c not in make_sample.CASES]
     if unknown:
         raise SystemExit(f"unknown cases: {unknown}")
 
+    box = testgen.build_sandbox(args)
     client, model = testgen.build_client(args.provider, args.model)
     results = run_all(client, model, cases, args.runs, effort=args.effort,
                       max_steps=args.max_steps, max_cost=args.max_cost, mutants=args.mutants,
-                      variant=args.variant, feedback_rounds=args.feedback_rounds)
+                      variant=args.variant, feedback_rounds=args.feedback_rounds, sandbox=box)
     summary = summarise(results)
     answered = sorted({m for r in results for m in r.get("answered_by", [])})
     Path(args.out).write_text(json.dumps(

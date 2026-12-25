@@ -24,6 +24,7 @@ flowchart LR
 |---|---|
 | `testgen.py` | The agent loop, its tools and guards, verification |
 | `mutate.py` | Plants mistakes on changed lines and scores the new tests |
+| `sandbox.py` | Runs the tests in a Docker container |
 | `claude_code.py`, `freeai.py` | Other model providers (Claude Code, OpenAI-style APIs) |
 | `make_sample.py`, `run_cases.py` | Five small cases and the batch experiment |
 | `test_testgen.py` | Tests for the agent itself, with a scripted fake model |
@@ -83,7 +84,7 @@ agent ran, because their tests or build failed on the test machine.
 
 ## Set up
 
-Needs Python 3.12, git and the .NET 9 SDK.
+Needs Python 3.12, git and the .NET 9 SDK (or Docker, with `--sandbox docker`).
 
     python -m venv .venv
     .venv\Scripts\python -m pip install -r requirements.txt
@@ -100,6 +101,21 @@ committed code is tested. Use `--test-project` if the repo has more than one tes
 
 The default provider is the Claude API (`ant auth login` or `ANTHROPIC_API_KEY`). That path is covered by
 the fake-model tests but has not been run against the live API.
+
+## Run the tests in a container
+
+With Docker installed and running (Linux containers):
+
+    .venv\Scripts\python testgen.py --repo sample-repo --provider freeai --sandbox docker
+
+The tests are built and run in `mcr.microsoft.com/dotnet/sdk:9.0` with no network. The clone is
+mounted read-only and copied inside the container, so the tests can write nowhere on your PC except
+the folder that receives the result files. NuGet packages are restored once, with network, before the
+model has written anything, and are kept in the `testgen-nuget` Docker volume.
+
+- Projects must build on Linux: .NET Framework and Windows-only targets will not.
+- Use `--sandbox-image` if your tests target another .NET runtime.
+- A container limits what a test can reach; it is not a guarantee against every escape.
 
 ## Free option: FreeAI
 
@@ -172,8 +188,8 @@ Two measurements are always reported. To enforce them, pass `--min-coverage 90` 
 
 ## Limits and risks
 
-- Tests written by a model run on your machine with your permissions. They are
-  not sandboxed. Use it only on code you trust, or run it inside a container.
+- Without `--sandbox docker`, tests written by a model run on your machine with your
+  permissions. Use that only on code you trust.
 - Your diff and the files the agent reads are sent to the model provider. Get
   approval before using it on work code.
 - Needs a test project that works with `dotnet test`. Coverage needs the
@@ -189,3 +205,4 @@ Exit code 0 means `passed` or `nothing_to_test`; anything else exits 1. The full
     .venv\Scripts\python -m unittest -v
 
 A scripted fake replaces the model, so this costs nothing. GitHub Actions runs these tests on every push.
+The real-container test is skipped where Docker is not available; a Linux job in GitHub Actions runs it.

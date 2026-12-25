@@ -9,6 +9,7 @@ nothing is copied into your repo until you approve it.
 import argparse
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ from pathlib import Path
 
 import claude_code
 import mutate
+import sandbox as sandboxes
 
 DEFAULT_MODEL = "claude-opus-5-5"
 FALLBACK_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5"}
@@ -112,11 +114,13 @@ def clean_env():
 
 
 class Workspace:
-    def __init__(self, root, test_project, timeout=600):
+    def __init__(self, root, test_project, timeout=600, sandbox=None):
         self.root = root.resolve()
         self.test_project = test_project.resolve()
         self.test_dir = self.test_project.parent
         self.timeout = timeout
+        self.sandbox = sandbox  # None runs the tests directly on this PC
+        self.restored = False
         self.written = {}  # relative path -> content, only files the agent created
         self.bugs = []
         self.locked_bugs = False
@@ -171,23 +175,25 @@ class Workspace:
 
     def test(self, coverage=True, restore=True):
         """Run the test project. Returns (counts, coverage report paths, output)."""
-        with tempfile.TemporaryDirectory() as results:
-            command = ["dotnet", "test", str(self.test_project), "--nologo",
-                       "--logger", "trx", "--results-directory", results]
-            if coverage:
-                command += ["--collect", "XPlat Code Coverage"]
-            if not restore:
-                command.append("--no-restore")
+        failure = {"ok": False, "total": 0, "passed": 0, "failed_classes": []}
+        # Result files may be owned by the container's user, so cleanup must not fail the run.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as results:
             try:
-                done = subprocess.run(command, cwd=self.root, env=clean_env(), capture_output=True,
-                                      text=True, encoding="utf-8", errors="replace",
-                                      timeout=self.timeout)
+                if self.sandbox:
+                    project = self.test_project.relative_to(self.root).as_posix()
+                    if not self.restored:  # first call is the baseline, before any model-written code
+                        done = self.sandbox.restore(self.root, project, self.timeout)
+                        if done.returncode:
+                            return failure, [], (done.stdout + done.stderr)[-8000:]
+                        self.restored = True
+                    done = self.sandbox.test(self.root, project, results, coverage, self.timeout)
+                else:
+                    done = self._test_here(results, coverage, restore)
             except subprocess.TimeoutExpired:
-                return ({"ok": False, "total": 0, "passed": 0, "failed_classes": []}, [],
-                        "tests timed out")
+                return failure, [], "tests timed out"
             total = passed = 0
             classes, failed_ids = {}, []
-            for trx in Path(results).rglob("*.trx"):
+            for trx in (p for p in Path(results).rglob("*.trx") if not p.is_symlink()):
                 for node in ET.parse(trx).iter():
                     if node.tag.endswith("Counters"):
                         total += int(node.get("total", 0))
@@ -198,11 +204,24 @@ class Workspace:
                                 classes[node.get("id")] = child.get("className", "")
                     elif node.tag.endswith("}UnitTestResult") and node.get("outcome") == "Failed":
                         failed_ids.append(node.get("testId"))
-            coverage = [ET.parse(p) for p in Path(results).rglob("coverage.cobertura.xml")]
+            coverage = [ET.parse(p) for p in Path(results).rglob("coverage.cobertura.xml")
+                        if not p.is_symlink()]
         counts = {"ok": done.returncode == 0, "total": total, "passed": passed,
                   "failed_classes": sorted({classes.get(i, "") for i in failed_ids})}
         output = done.stdout + done.stderr
+        if self.sandbox:  # show the model repo-relative paths, not container paths
+            output = output.replace(self.sandbox.mount + "/", "")
         return counts, coverage, output[-8000:]
+
+    def _test_here(self, results, coverage, restore):
+        command = ["dotnet", "test", str(self.test_project), "--nologo",
+                   "--logger", "trx", "--results-directory", results]
+        if coverage:
+            command += ["--collect", "XPlat Code Coverage"]
+        if not restore:
+            command.append("--no-restore")
+        return subprocess.run(command, cwd=self.root, env=clean_env(), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=self.timeout)
 
     def run_tests(self):
         counts, _, output = self.test()
@@ -225,7 +244,7 @@ class Workspace:
             return f"error: {error}", True
 
 
-def diff_coverage(reports, root, changed):
+def diff_coverage(reports, root, changed, mount=None):
     """(covered, coverable) counts for the changed lines, or None without coverage data."""
     if not reports:
         return None
@@ -235,7 +254,11 @@ def diff_coverage(reports, root, changed):
         for cls in report.iter("class"):
             name = cls.get("filename", "")
             for source in sources or [""]:
-                full = Path(source, name).resolve()
+                joined = posixpath.join(source, name) if mount else None
+                if mount and joined.startswith(mount + "/"):  # a path inside the container
+                    full = (root / joined[len(mount) + 1:]).resolve()
+                else:
+                    full = Path(source, name).resolve()
                 if full.is_relative_to(root):
                     rel = full.relative_to(root).as_posix()
                     for line in cls.iter("line"):
@@ -342,7 +365,7 @@ def agent_loop(client, workspace, messages, system, model, effort, max_steps, ma
 
 def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
              model=DEFAULT_MODEL, effort="medium", max_steps=30, max_cost=2.0, mutants=0,
-             variant="a", feedback_rounds=2, min_coverage=None, min_score=None):
+             variant="a", feedback_rounds=2, min_coverage=None, min_score=None, sandbox=None):
     """Run the whole job in a throwaway clone and return a report.
 
     variant a: plain instructions. b: adds the boundary-value rule.
@@ -373,7 +396,7 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
         if not changed:
             return {"status": "nothing_to_test", "files": {}}
 
-        workspace = Workspace(root, project)
+        workspace = Workspace(root, project, sandbox=sandbox)
         print("Running the existing tests...")
         before, _, output = workspace.test()
         if not before["ok"]:
@@ -435,7 +458,7 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
             status = "no_tests_added"
         else:
             status = "passed"
-        coverage = diff_coverage(reports, root, changed)
+        coverage = diff_coverage(reports, root, changed, sandbox.mount if sandbox else None)
         seconds = round(time.time() - started)
         mutation = None
         if status == "passed" and mutants:
@@ -454,6 +477,7 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
             "shortfalls": shortfalls, "summary": summary, "steps": steps,
             "estimated_cost_usd": round(cost, 4), "seconds": seconds,
             "mutation": mutation, "feedback": feedback,
+            "sandbox": sandbox.image if sandbox else None,
             "model": model, "answered_by": getattr(client, "answered_by", [model]),
             "model_wait_seconds": round(waits),
             "tool_errors": sum(1 for entry in log if entry.get("error")),
@@ -470,7 +494,7 @@ def build_client(provider, model=None):
         if not key:
             raise SystemExit("Set FREEAI_API_KEY to your own FreeAI token")
         print("FreeAI: code is sent to third-party providers, and the tests they write run "
-              "on this PC. Use it only for sample or public code.")
+              "on this PC (unless you use --sandbox docker). Use it only for sample or public code.")
         return freeai.FreeAIClient(key), model or freeai.DEFAULT_MODEL
     if provider == "gemini":
         import freeai
@@ -478,16 +502,31 @@ def build_client(provider, model=None):
         if not key:
             raise SystemExit("Set GEMINI_API_KEY to your own Gemini API key")
         print("Gemini free tier: Google may use the code you send to improve its products, "
-              "and the tests the model writes run on this PC. Use it only for sample or public code.")
+              "and the tests the model writes run on this PC (unless you use --sandbox docker). Use it only for sample or public code.")
         return freeai.GeminiClient(key), model or freeai.GEMINI_DEFAULT_MODEL
     if provider == "claude-code":
         if not shutil.which("claude"):
             raise SystemExit("Claude Code (claude) is not installed or not on PATH")
         print("Claude Code: uses your sign-in and its usage limits. The code is sent to Anthropic, "
-              "and the tests the model writes run on this PC.")
+              "and the tests the model writes run on this PC (unless you use --sandbox docker).")
         return claude_code.ClaudeCodeClient(), model or "default"
     import anthropic
     return anthropic.Anthropic(), model or DEFAULT_MODEL
+
+
+def add_sandbox_options(parser):
+    parser.add_argument("--sandbox", default="none", choices=["none", "docker"],
+                        help="docker: build and run the tests in a container without network access")
+    parser.add_argument("--sandbox-image", default=sandboxes.DEFAULT_IMAGE,
+                        help="Linux .NET SDK image; it needs the runtime your tests target")
+
+
+def build_sandbox(args):
+    if args.sandbox == "none":
+        return None
+    box = sandboxes.DockerSandbox(args.sandbox_image)
+    box.check()
+    return box
 
 
 def apply(repo, files):
@@ -523,17 +562,19 @@ def main():
                         help="fail if under this percentage of changed lines run")
     parser.add_argument("--min-score", type=float,
                         help="fail if under this mutation score in percent (needs --mutants)")
+    add_sandbox_options(parser)
     args = parser.parse_args()
-    for tool in ("git", "dotnet"):
+    for tool in ("git",) if args.sandbox == "docker" else ("git", "dotnet"):
         if not shutil.which(tool):
             raise SystemExit(f"{tool} is not on PATH")
     if not Path(args.repo).is_dir():
         raise SystemExit(f"--repo is not a folder: {args.repo}")
 
+    box = build_sandbox(args)
     client, model = build_client(args.provider, args.model)
     report = generate(client, args.repo, args.base, args.head, args.test_project,
                       model, args.effort, args.max_steps, args.max_cost, args.mutants,
-                      args.variant, args.feedback_rounds, args.min_coverage, args.min_score)
+                      args.variant, args.feedback_rounds, args.min_coverage, args.min_score, box)
     Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     shown = {k: v for k, v in report.items() if k not in ("files", "tool_log", "output")}

@@ -15,6 +15,7 @@ import freeai
 import make_sample
 import mutate
 import run_cases
+import sandbox
 import testgen
 
 HERE = Path(__file__).parent
@@ -418,6 +419,110 @@ class Guards(unittest.TestCase):
     def test_changed_lines(self):
         diff = "+++ b/A.cs\n@@ -1 +2,3 @@\n@@ -9,2 +12,0 @@\n+++ /dev/null\n@@ -1 +0,0 @@\n"
         self.assertEqual(testgen.changed_lines(diff), {"A.cs": {2, 3, 4}})
+
+
+class StubSandbox:
+    """Records calls and writes a result file where a container would."""
+    mount, image = "/work", "stub"
+
+    def __init__(self, restore_code=0):
+        self.calls, self.restore_code = [], restore_code
+
+    def restore(self, root, project, timeout):
+        self.calls.append("restore")
+        return NS(returncode=self.restore_code, stdout="restore output", stderr="")
+
+    def test(self, root, project, results, coverage, timeout):
+        self.calls.append("test")
+        return NS(returncode=0, stdout="/work/Shop/Pricing.cs(3,1): warning", stderr="")
+
+
+class Sandbox(unittest.TestCase):
+    def setUp(self):
+        self.box = sandbox.DockerSandbox("image:1")
+
+    def test_tests_run_without_network_and_cannot_write_to_the_clone(self):
+        command = self.box.test_command("n", "C:/clone", "T/T.csproj", "C:/results", True)
+        self.assertEqual(command[command.index("--network") + 1], "none")
+        self.assertIn("type=bind,source=C:/clone,target=/src,readonly", command)
+        self.assertIn("type=volume,source=testgen-nuget,target=/nuget,readonly", command)
+        writable = [a for a in command if a.startswith("type=") and not a.endswith(",readonly")]
+        self.assertEqual(writable, ["type=bind,source=C:/results,target=/results"])
+
+    def test_paths_are_passed_as_arguments_not_shell_text(self):
+        command = self.box.test_command("n", "C:/clone", "a b;x/T.csproj", "C:/r", False)
+        self.assertIn("/work/a b;x/T.csproj", command)
+        self.assertNotIn("b;x", command[command.index("-c") + 1])
+
+    def test_host_secrets_are_not_passed_into_the_container(self):
+        os.environ["FAKE_API_KEY"] = "not-a-real-key"
+        try:
+            command = self.box.test_command("n", "r", "p", "o", False)
+        finally:
+            del os.environ["FAKE_API_KEY"]
+        self.assertNotIn("not-a-real-key", " ".join(command))
+
+    def test_missing_docker_is_explained(self):
+        with self.assertRaisesRegex(SystemExit, "needs Docker"):
+            sandbox.DockerSandbox(docker="no-such-docker-program").check()
+
+    def test_restores_once_and_shows_repo_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, box = Path(folder), StubSandbox()
+            workspace = testgen.Workspace(root, root / "T/T.csproj", sandbox=box)
+            workspace.test()
+            _, _, output = workspace.test()
+            self.assertEqual(box.calls, ["restore", "test", "test"])
+            self.assertTrue(output.startswith("Shop/Pricing.cs"))
+
+    def test_failed_restore_stops_before_any_test_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, box = Path(folder), StubSandbox(restore_code=1)
+            counts, _, output = testgen.Workspace(root, root / "T/T.csproj", sandbox=box).test()
+            self.assertFalse(counts["ok"])
+            self.assertEqual(box.calls, ["restore"])
+            self.assertIn("restore output", output)
+
+
+def docker_ready():
+    try:
+        done = subprocess.run(["docker", "version", "--format", "{{.Server.Os}}"],
+                              capture_output=True, text=True, timeout=60)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0 and done.stdout.strip() == "linux"
+
+
+@unittest.skipUnless(docker_ready(), "needs Docker with Linux containers")
+class RealContainer(unittest.TestCase):
+    def test_full_run_inside_a_container_that_cannot_reach_the_network_or_the_clone(self):
+        probe = """using System.IO;
+using System.Net.Sockets;
+using Xunit;
+
+public class ProbeTests
+{
+    [Fact]
+    public void HasNoNetwork() =>
+        Assert.ThrowsAny<SocketException>(() => new TcpClient().Connect("1.1.1.1", 443));
+
+    [Fact]
+    public void CannotWriteToTheClone() =>
+        Assert.ThrowsAny<System.Exception>(() => File.WriteAllText("/src/planted.txt", "x"));
+}
+"""
+        box = sandbox.DockerSandbox()
+        box.check()
+        write_probe = ("write_test_file", {"path": "Shop.Tests/ProbeTests.cs", "content": probe})
+        with tempfile.TemporaryDirectory() as folder:
+            client = FakeClient(reply(WRITE, write_probe), reply(text="covered"))
+            report = testgen.generate(client, sample(folder), sandbox=box, mutants=4)
+        self.assertEqual(report["status"], "passed", report.get("output"))
+        self.assertEqual(report["tests_added"], 5)
+        covered, coverable = report["changed_lines_covered"]
+        self.assertGreater(coverable, 0)
+        self.assertEqual(covered, coverable)
+        self.assertGreater(report["mutation"]["killed_by_new_tests"], 0)
 
 
 if __name__ == "__main__":
