@@ -1,0 +1,13 @@
+.venv/
+.vs/
+__pycache__/
+bin/
+obj/
+TestResults/
+sample-repo/
+# run output: holds local paths and model output
+*.json
+# private notes
+*-private.md
+# keys
+.env
