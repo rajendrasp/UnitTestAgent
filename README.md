@@ -3,11 +3,10 @@
 An LLM agent that writes unit tests for the code in your latest commits, **checks its own work with the
 program rather than the model's word**, and offers to add the tests to your repo.
 
-A run passes only if the existing tests passed before, the whole test project passes afterwards with more
-tests than before, and the model did not report a bug. The program also **measures** how good the new tests
-are: which changed lines they run, and, with `--mutants`, whether they fail when small mistakes are planted
-in that code (mutation testing). These two numbers are reported for you to judge; they do not decide pass or
-fail.
+A run passes only if the existing tests passed before and the whole test project passes afterwards with more
+tests than before. The program also **measures** how good the new tests are: which changed lines they run,
+and, with `--mutants`, whether they fail when small mistakes are planted in that code (mutation testing).
+These two numbers decide pass or fail only if you set a minimum with `--min-coverage` or `--min-score`.
 
 ## How it works
 
@@ -17,7 +16,7 @@ flowchart LR
     B --> C[Existing tests must pass]
     C --> D[Model loop with tools:<br>read, search, write test, run]
     D --> E[Program decides pass or fail:<br>tests pass, more tests than before]
-    E --> F[Reported, not enforced:<br>changed-line coverage,<br>planted mistakes with --mutants]
+    E --> F[Measured:<br>changed-line coverage,<br>planted mistakes with --mutants]
     F --> G[Human approves]
 ```
 
@@ -64,6 +63,23 @@ never sees. These numbers were measured with the first 16 kinds of planted mista
 
 Small cases, one model and few runs: differences of a few points are noise. Mutation testing itself is not
 new (Stryker.NET, PIT); this uses a simple textual version as the judge.
+
+## Real commits from public libraries
+
+One run each with `--provider claude-code --variant b` (`claude-opus-5-5`). For each commit the agent got
+the library change without the author's new tests.
+
+| Library and commit | New tests | Changed lines run | Outcome |
+|---|---|---|---|
+| [Slugify](https://github.com/ctolkien/Slugify) `18aeb62` | 23 | 9 of 9 | Real crash at `MaximumLength = 0`, fixed in later code |
+| [GuardClauses](https://github.com/ardalis/GuardClauses) `f1411c4` | 23 | 7 of 7 | Real bug: two arguments ignored, fixed in later code |
+| [FluentResults](https://github.com/altmann/FluentResults) `8303a14` | 18 | 6 of 6 | No bug reported; caught 1 of 1 planted mistake |
+| FluentResults `d722677` | 48 | 14 of 14 | No bug reported; caught 1 of 1 planted mistake |
+
+Read these with care: four hand-picked commits and one run each. Public libraries may be in the model's
+training data. The commits without a report were not checked for missed bugs. Planted mistakes are scored
+only on passing runs, and these two commits had very few. Two other candidates were dropped before the
+agent ran, because their tests or build failed on the test machine.
 
 ## Set up
 
@@ -144,7 +160,11 @@ The program decides, not the model: existing tests must pass first, then the
 whole test project must pass with more tests than before. Skipped tests are
 refused.
 
-Two measurements are reported but never change the result, so read them before adding the tests:
+A model's bug report counts (`possible_bug`) only if a test really fails. A report with no failing test
+is listed under `concerns` and does not change the result.
+
+Two measurements are always reported. To enforce them, pass `--min-coverage 90` or `--min-score 80`
+(with `--mutants`); a run under the bar ends as `below_quality_bar` and exits with code 1:
 
 - `changed_lines_covered`: how many of the new lines ran.
 - `mutation`: the planted mistakes caught and missed. It is off unless you pass `--mutants N`
@@ -159,8 +179,13 @@ Two measurements are reported but never change the result, so read them before a
 - Needs a test project that works with `dotnet test`. Coverage needs the
   `coverlet.collector` package in it.
 
+## Use in a script or pipeline
+
+Exit code 0 means `passed` or `nothing_to_test`; anything else exits 1. The full result is in the
+`--report` JSON file. Without a terminal, no files are added to your repo.
+
 ## Test the agent itself
 
     .venv\Scripts\python -m unittest -v
 
-A scripted fake replaces the model, so this costs nothing.
+A scripted fake replaces the model, so this costs nothing. GitHub Actions runs these tests on every push.

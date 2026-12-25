@@ -12,8 +12,8 @@ from pathlib import Path
 OPERATORS = [
     ("ge->gt", r">=", ">"),
     ("le->lt", r"<=", "<"),
-    ("gt->ge", r"(?<![=\-<>])>(?![=>])", ">="),
-    ("lt->le", r"(?<![=<>])<(?![=<])", "<="),
+    ("gt->ge", r"(?<=\s)>(?=\s)", ">="),  # spaces required, so generics are left alone
+    ("lt->le", r"(?<=\s)<(?=\s)", "<="),
     ("eq->ne", r"==", "!="),
     ("ne->eq", r"!=", "=="),
     ("and->or", r"&&", "||"),

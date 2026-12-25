@@ -192,7 +192,10 @@ class ClaudeCode(unittest.TestCase):
         self.assertEqual(report["status"], "no_tests_added")
 
     def test_bug_report_file_marks_a_possible_bug(self):
-        report = self.run_fake({"BUG_REPORT.md": "100 items get no discount"})
+        failing = ("using Shop;\nusing Xunit;\npublic class WrongTests\n{\n    [Fact]\n"
+                   "    public void Fails() => Assert.Equal(1m, Pricing.BulkTotal(1m, 100));\n}\n")
+        report = self.run_fake({"Shop.Tests/WrongTests.cs": failing,
+                                "BUG_REPORT.md": "100 items get no discount"})
         self.assertEqual(report["status"], "possible_bug")
         self.assertEqual(report["bugs"], ["100 items get no discount"])
 
@@ -262,6 +265,12 @@ class Mutation(unittest.TestCase):
             found = mutate.candidates(folder, {"A.cs": {1, 2, 3}})
         self.assertEqual([(m["line"], m["operator"]) for m in found], [(2, "ge->gt"), (3, "empty string")])
 
+    def test_generic_brackets_are_not_mistaken_for_comparisons(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "A.cs").write_text("Result<List<int>> a = Get<T>(x < y, x > z);\n", encoding="utf-8")
+            found = mutate.candidates(folder, {"A.cs": {1}})
+        self.assertEqual(sorted(m["operator"] for m in found), ["gt->ge", "lt->le"])
+
     def test_each_added_operator_makes_the_expected_edit(self):
         cases = {
             "var a = x / y;": ("divide->times", "var a = x * y;"),
@@ -286,6 +295,43 @@ class Mutation(unittest.TestCase):
                     self.assertEqual(len(found), 1)
                     mutate.apply(folder, found[0])
                     self.assertEqual(path.read_text(encoding="utf-8").rstrip("\n"), expected)
+
+
+class Production(unittest.TestCase):
+    def run_with(self, *calls, **kwargs):
+        client = FakeClient(*[reply(call) for call in calls], reply(text="done"))
+        with tempfile.TemporaryDirectory() as folder:
+            return testgen.generate(client, sample(folder), **kwargs)
+
+    def test_bug_report_without_a_failing_test_is_only_a_concern(self):
+        report = self.run_with(("write_test_file", {"path": "Shop.Tests/BulkTotalTests.cs", "content": NEW_TEST}),
+                               ("report_bug", {"description": "No bugs found"}))
+        self.assertEqual(report["status"], "passed", report.get("output"))
+        self.assertEqual((report["bugs"], report["concerns"]), ([], ["No bugs found"]))
+
+    def test_weak_tests_fail_the_requested_bar(self):
+        report = self.run_with(("write_test_file", {"path": "Shop.Tests/WeakTests.cs", "content": WEAK_TEST}),
+                               mutants=20, min_score=100)
+        self.assertEqual(report["status"], "below_quality_bar", report.get("output"))
+        self.assertIn("mutation score", report["shortfalls"][0])
+
+    def test_quality_bar_rules(self):
+        check = testgen.quality_shortfalls
+        self.assertEqual(check((9, 9), {"score": 1.0}, 90, 90), [])
+        self.assertEqual(check(None, None, None, None), [])
+        self.assertIn("coverlet", check(None, None, 80, None)[0])
+        self.assertEqual(len(check((1, 2), {"score": 0.5}, 80, 80)), 2)
+
+    def test_score_bar_needs_mutants(self):
+        with self.assertRaises(SystemExit):
+            testgen.generate(FakeClient(), ".", min_score=80)
+
+    def test_missing_sign_in_is_reported_plainly(self):
+        def create(**_):
+            raise TypeError("Could not resolve authentication method.")
+        with self.assertRaises(SystemExit) as caught:
+            testgen.call_model(create)
+        self.assertIn("ant auth login", str(caught.exception))
 
 
 class Cases(unittest.TestCase):

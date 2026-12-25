@@ -276,6 +276,33 @@ def feedback_text(survivors):
             "assertion. When they pass, reply with a short summary and stop (no tool call).")
 
 
+def call_model(create, **request):
+    """Call the model, turning SDK and sign-in failures into a readable exit message."""
+    try:
+        return create(**request)
+    except Exception as error:
+        kind = type(error).__module__.split(".")[0]
+        if kind == "anthropic" or "authentication method" in str(error):
+            raise SystemExit(f"The model request failed: {error}\n"
+                             "Check your sign-in (`ant auth login` or ANTHROPIC_API_KEY) "
+                             "and your network, then run again.")
+        raise
+
+
+def quality_shortfalls(coverage, mutation, min_coverage, min_score):
+    """Reasons the tests miss the bar the caller asked for (percentages)."""
+    short = []
+    if min_coverage is not None:
+        if not coverage or not coverage[1]:
+            short.append("no coverage data: add the coverlet.collector package to the test project")
+        elif 100 * coverage[0] / coverage[1] < min_coverage:
+            short.append(f"changed-line coverage {coverage[0]}/{coverage[1]} is below {min_coverage}%")
+    if min_score is not None and mutation and mutation["score"] is not None:
+        if 100 * mutation["score"] < min_score:
+            short.append(f"mutation score {mutation['score']:.0%} is below {min_score}%")
+    return short
+
+
 def agent_loop(client, workspace, messages, system, model, effort, max_steps, max_cost, log):
     """Let the model call tools until it finishes or hits a limit. Extends messages and log."""
     cost = waits = 0.0
@@ -288,7 +315,7 @@ def agent_loop(client, workspace, messages, system, model, effort, max_steps, ma
 
     for step in range(1, max_steps + 1):
         asked = time.time()
-        response = create(messages=messages, **request)
+        response = call_model(create, messages=messages, **request)
         waits += time.time() - asked
         cost += 0 if free else estimate_cost(model, response.usage)
         messages.append({"role": "assistant", "content": response.content})
@@ -315,7 +342,7 @@ def agent_loop(client, workspace, messages, system, model, effort, max_steps, ma
 
 def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
              model=DEFAULT_MODEL, effort="medium", max_steps=30, max_cost=2.0, mutants=0,
-             variant="a", feedback_rounds=2):
+             variant="a", feedback_rounds=2, min_coverage=None, min_score=None):
     """Run the whole job in a throwaway clone and return a report.
 
     variant a: plain instructions. b: adds the boundary-value rule.
@@ -326,6 +353,8 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
         raise SystemExit("variant must be a, b or c")
     if variant == "c" and not mutants:
         raise SystemExit("variant c needs --mutants")
+    if min_score is not None and not mutants:
+        raise SystemExit("--min-score needs --mutants")
     started = time.time()
     repo = Path(git(repo, "rev-parse", "--show-toplevel").strip())
     base_sha = git(repo, "rev-parse", "--verify", base + "^{commit}").strip()
@@ -395,7 +424,8 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
         print("Verifying...")
         after, reports, output = workspace.test()
         added = after["total"] - before["total"]
-        if workspace.bugs:
+        # A bug report counts only if a test really fails; otherwise it is kept as a concern.
+        if workspace.bugs and not after["ok"]:
             status = "possible_bug"
         elif stop != "finished":
             status = stop
@@ -411,10 +441,17 @@ def generate(client, repo, base="HEAD~1", head="HEAD", test_project=None,
         if status == "passed" and mutants:
             print("Final check against planted mistakes the agent never saw...")
             mutation = mutate.run(workspace, held, new_classes())
+        shortfalls = []
+        if status == "passed":
+            shortfalls = quality_shortfalls(coverage, mutation, min_coverage, min_score)
+            if shortfalls:
+                status = "below_quality_bar"
         return {
             "status": status, "variant": variant, "tests_added": added,
             "changed_lines_covered": coverage,
-            "bugs": workspace.bugs, "summary": summary, "steps": steps,
+            "bugs": workspace.bugs if status == "possible_bug" else [],
+            "concerns": [] if status == "possible_bug" else workspace.bugs,
+            "shortfalls": shortfalls, "summary": summary, "steps": steps,
             "estimated_cost_usd": round(cost, 4), "seconds": seconds,
             "mutation": mutation, "feedback": feedback,
             "model": model, "answered_by": getattr(client, "answered_by", [model]),
@@ -482,14 +519,21 @@ def main():
                         help="a plain, b boundary rule, c boundary rule + feedback on missed mistakes")
     parser.add_argument("--feedback-rounds", type=int, default=2)
     parser.add_argument("--report", default="report.json")
+    parser.add_argument("--min-coverage", type=float,
+                        help="fail if under this percentage of changed lines run")
+    parser.add_argument("--min-score", type=float,
+                        help="fail if under this mutation score in percent (needs --mutants)")
     args = parser.parse_args()
-    if not shutil.which("dotnet"):
-        raise SystemExit("dotnet is not on PATH")
+    for tool in ("git", "dotnet"):
+        if not shutil.which(tool):
+            raise SystemExit(f"{tool} is not on PATH")
+    if not Path(args.repo).is_dir():
+        raise SystemExit(f"--repo is not a folder: {args.repo}")
 
     client, model = build_client(args.provider, args.model)
     report = generate(client, args.repo, args.base, args.head, args.test_project,
                       model, args.effort, args.max_steps, args.max_cost, args.mutants,
-                      args.variant, args.feedback_rounds)
+                      args.variant, args.feedback_rounds, args.min_coverage, args.min_score)
     Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     shown = {k: v for k, v in report.items() if k not in ("files", "tool_log", "output")}
